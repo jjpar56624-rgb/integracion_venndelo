@@ -13,6 +13,8 @@ interface TiendaConfig {
   webEmail: string;
   webPassword: string;
   driveFolderId: string;
+  storeName: string; // nombre en la pantalla "Selecciona tu tienda"
+  storeId: string;
 }
 
 interface ArchivoProcessado {
@@ -90,7 +92,12 @@ export class DescargaPedidosService implements OnModuleInit {
       }
     }
 
-    if (archivosProcessados.length > 0) {
+    // Solo con todas las tiendas: un consolidado parcial borraría los datos de la que falló
+    if (archivosProcessados.length < tiendas.length) {
+      const error = 'No se actualizó: falló al menos una tienda (se conservan los datos anteriores)';
+      this.logger.warn(`Consolidado: ${error}`);
+      resultados.push({ tienda: 'Consolidado', ok: false, error });
+    } else {
       try {
         const enlace = await this.consolidarEnSheets(archivosProcessados);
         this.logger.log(`✔ Consolidado: ${enlace}`);
@@ -109,102 +116,31 @@ export class DescargaPedidosService implements OnModuleInit {
     return { resultados, duracion };
   }
 
-  // ─── Paso 1: login → JWT → API export → Buffer ────────────────────────────
+  // ─── Paso 1: panel web → botón Exportar → Buffer ──────────────────────────
 
   private async descargarPedidos(tienda: TiendaConfig): Promise<Buffer> {
-    this.logger.log(`  · [${tienda.nombre}] Iniciando login con ${tienda.webEmail}`);
-
-    const MAX_LOGIN_ATTEMPTS = 3;
-    const LOGIN_RETRY_DELAY  = 10_000; // 10 s entre reintentos
-
-    let jwt = '';
-    for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
-      try {
-        this.logger.log(`  · [${tienda.nombre}] Login intento ${attempt}/${MAX_LOGIN_ATTEMPTS}`);
-        jwt = await this.obtenerJWT(tienda.webEmail, tienda.webPassword);
-        if (jwt) break;
-        throw new Error('Token vacío en localStorage');
-      } catch (err: any) {
-        this.logger.error(`  · [${tienda.nombre}] Login intento ${attempt} falló: ${err.message}`);
-        if (attempt < MAX_LOGIN_ATTEMPTS) {
-          this.logger.log(`  · [${tienda.nombre}] Reintentando login en ${LOGIN_RETRY_DELAY / 1000}s...`);
-          await new Promise((r) => setTimeout(r, LOGIN_RETRY_DELAY));
-        } else {
-          throw new Error(`Login fallido tras ${MAX_LOGIN_ATTEMPTS} intentos (${tienda.nombre}): ${err.message}`);
-        }
-      }
-    }
-
-    if (!jwt) throw new Error(`JWT vacío para ${tienda.nombre} — login fallido`);
-    this.logger.log(`  · [${tienda.nombre}] JWT obtenido (${jwt.length} chars)`);
+    const MAX_EXPORT_ATTEMPTS = 3;
+    const EXPORT_RETRY_DELAY  = 10_000; // 10 s entre reintentos
 
     const hoy = this.isoFecha(new Date());
-    const startAt = this.configService.get<string>('descargaPedidos.startAt', '2026-03-01');
-    this.logger.log(`  · [${tienda.nombre}] Llamando API export: ${startAt} → ${hoy}`);
+    const startAt = this.configService.getOrThrow<string>('descargaPedidos.startAt');
 
-    const MAX_EXPORT_ATTEMPTS = 3;
-    const EXPORT_TIMEOUT_MS   = 120_000; // 2 minutos por intento
-    const EXPORT_RETRY_DELAY  = 10_000;  // 10 s entre reintentos
-
-    let exportRes: any;
-    let lastExportError: Error | null = null;
-
+    let downloadUrl = '';
     for (let attempt = 1; attempt <= MAX_EXPORT_ATTEMPTS; attempt++) {
       try {
-        this.logger.log(`  · [${tienda.nombre}] API export (intento ${attempt}/${MAX_EXPORT_ATTEMPTS})`);
-        exportRes = await firstValueFrom(
-          this.httpService.post(
-            'https://app.venndelo.com/v2/admin/rpc',
-            {
-              jsonrpc: '2.0',
-              id: -1,
-              method: 'Admin_Order_Export.export',
-              params: { start_at: startAt, end_at: hoy },
-            },
-            {
-              timeout: EXPORT_TIMEOUT_MS,
-              params: { s: 'default', m: 'Admin_Order_Export.export' },
-              headers: {
-                'x-venndelo-admin-token': jwt,
-                'Content-Type': 'application/json;charset=UTF-8',
-                Accept: 'application/json, text/plain, */*',
-              },
-            },
-          ),
-        );
-        lastExportError = null;
-        break; // éxito
-      } catch (httpErr: any) {
-        const status  = httpErr?.response?.status ?? 'sin respuesta';
-        const code    = httpErr?.code ?? '';
-        const message = httpErr?.message ?? '';
-        const body    = JSON.stringify(httpErr?.response?.data ?? {}).slice(0, 300);
-        this.logger.error(`  · [${tienda.nombre}] Error export intento ${attempt}: status=${status} code=${code} message=${message} body=${body}`);
-        lastExportError = new Error(`API export falló con status ${status} code=${code} (${tienda.nombre})`);
-        if (attempt < MAX_EXPORT_ATTEMPTS) {
-          this.logger.log(`  · [${tienda.nombre}] Reintentando export en ${EXPORT_RETRY_DELAY / 1000}s...`);
-          await new Promise((r) => setTimeout(r, EXPORT_RETRY_DELAY));
+        this.logger.log(`  · [${tienda.nombre}] Exportando ${startAt} → ${hoy} (intento ${attempt}/${MAX_EXPORT_ATTEMPTS})`);
+        downloadUrl = await this.obtenerUrlExportacion(tienda, startAt, hoy);
+        break;
+      } catch (err: any) {
+        this.logger.error(`  · [${tienda.nombre}] Exportación intento ${attempt} falló: ${err.message}`);
+        if (attempt === MAX_EXPORT_ATTEMPTS) {
+          throw new Error(`Exportación fallida tras ${MAX_EXPORT_ATTEMPTS} intentos (${tienda.nombre}): ${err.message}`);
         }
+        await new Promise((r) => setTimeout(r, EXPORT_RETRY_DELAY));
       }
     }
 
-    if (lastExportError) throw lastExportError;
-
-    this.logger.log(`  · [${tienda.nombre}] Respuesta export HTTP 200 — analizando resultado`);
-
-    if (exportRes.data?.error) {
-      const msg = exportRes.data.error.message ?? JSON.stringify(exportRes.data.error);
-      this.logger.error(`  · [${tienda.nombre}] Error JSON-RPC: ${msg}`);
-      throw new Error(`API export (${tienda.nombre}): ${msg}`);
-    }
-
-    const downloadUrl: string = exportRes.data?.result?.url;
-    if (!downloadUrl) {
-      this.logger.error(`  · [${tienda.nombre}] Respuesta sin URL: ${JSON.stringify(exportRes.data).slice(0, 300)}`);
-      throw new Error(`Sin URL de descarga para ${tienda.nombre}`);
-    }
-
-    this.logger.log(`  · [${tienda.nombre}] URL de descarga obtenida: ${downloadUrl.slice(0, 120)}...`);
+    this.validarExportacion(downloadUrl, tienda, startAt, hoy);
 
     // ── Descarga con reintentos ───────────────────────────────────────────────
     const MAX_DOWNLOAD_ATTEMPTS = 3;
@@ -259,39 +195,73 @@ export class DescargaPedidosService implements OnModuleInit {
     throw lastDownloadError ?? new Error(`Descarga fallida tras ${MAX_DOWNLOAD_ATTEMPTS} intentos (${tienda.nombre})`);
   }
 
-  private async obtenerJWT(email: string, password: string): Promise<string> {
-    this.logger.log(`  · [Login] Lanzando Chromium (platform=${process.platform})`);
+  private async obtenerUrlExportacion(tienda: TiendaConfig, desde: string, hasta: string): Promise<string> {
     const browser = await chromium.launch({
       headless: true,
       ...(process.platform === 'win32' && { channel: 'chrome' }),
     });
-    const page = await browser.newPage();
     try {
-      this.logger.log(`  · [Login] Navegando a login`);
-      await page.goto('https://app.venndelo.com/web/#/login', {
-        waitUntil: 'load',
-        timeout: 60_000,
-      });
-      this.logger.log(`  · [Login] Página cargada — llenando credenciales`);
-      await page.fill('input[placeholder="Correo Electrónico"]', email);
-      await page.fill('input[type="password"]', password);
-      this.logger.log(`  · [Login] Haciendo clic en Ingresar`);
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      // El aviso de notificaciones (OneSignal) tapa los botones del panel
+      await context.route(/onesignal/i, (route) => route.abort());
+      const page = await context.newPage();
+      page.setDefaultTimeout(60_000);
+
+      await page.goto('https://app.venndelo.com/web/#/login', { waitUntil: 'load', timeout: 60_000 });
+      await page.fill('input[placeholder="Correo Electrónico"]', tienda.webEmail);
+      await page.fill('input[type="password"]', tienda.webPassword);
       await page.click('button.x-button-ingresar');
-      this.logger.log(`  · [Login] Esperando redirección post-login`);
-      await page.waitForFunction(
-        () => !window.location.hash.includes('/login'),
-        { timeout: 60_000 },
-      );
-      await page.waitForLoadState('load', { timeout: 30_000 });
-      this.logger.log(`  · [Login] Redireccionado — extrayendo token de localStorage`);
-      const raw: string | null = await page.evaluate(() => localStorage.getItem('token'));
-      const token = raw ? (JSON.parse(raw) as string) : '';
-      this.logger.log(`  · [Login] Token ${token ? 'encontrado' : 'NO encontrado en localStorage'}`);
-      return token;
+      await page.waitForFunction(() => !window.location.href.includes('/login'));
+      await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => undefined);
+      this.logger.log(`  · [${tienda.nombre}] Sesión iniciada`);
+
+      // La selección de tienda solo aparece en cuentas con acceso a varias
+      const selector = page.getByRole('heading', { name: 'Selecciona tu tienda' });
+      await selector.waitFor({ timeout: 10_000 }).catch(() => undefined);
+      if (await selector.isVisible()) {
+        const nombreBoton = new RegExp(`^${tienda.storeName.replace(/\./g, '\\.')}\\s`);
+        await page.getByRole('button', { name: nombreBoton }).click();
+        await page.waitForURL((url) => !url.pathname.includes('select-store'));
+        await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => undefined);
+        this.logger.log(`  · [${tienda.nombre}] Tienda seleccionada: ${tienda.storeName}`);
+      }
+
+      await page.goto('https://app.venndelo.com/web/#/app/pedidos-l3', { waitUntil: 'load' });
+      await page.locator('a[ng-click^="togglePopExportar"]').click();
+      await page.getByText('Exportar Pedidos', { exact: true }).click();
+
+      const inputDesde = page.locator('input[placeholder="Desde"]');
+      const inputHasta = page.locator('input[placeholder="Hasta"]');
+      await inputDesde.click();
+      await inputDesde.fill(desde);
+      await inputHasta.click();
+      await inputHasta.fill(hasta);
+      await inputHasta.press('Enter');
+
+      // El panel abre el archivo en una ventana nueva: se escucha en todo el contexto
+      const [request] = await Promise.all([
+        context.waitForEvent('request', {
+          predicate: (r) => r.url().includes('/v2/api/download/order-export/'),
+          timeout: 120_000,
+        }),
+        page.getByText('Exportar', { exact: true }).click(),
+      ]);
+      return request.url();
     } finally {
       await browser.close();
-      this.logger.log(`  · [Login] Browser cerrado`);
     }
+  }
+
+  // La URL trae un JWT con la tienda y el rango: se comprueba antes de usar el archivo
+  private validarExportacion(url: string, tienda: TiendaConfig, desde: string, hasta: string): void {
+    const payload = url.split('/order-export/')[1]?.split('.')[1] ?? '';
+    const datos = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8') || '{}');
+    if (String(datos.store_id) !== String(tienda.storeId) || datos.start_at !== desde || datos.end_at !== hasta) {
+      throw new Error(
+        `El export no corresponde a ${tienda.nombre}: tienda=${datos.store_id} (esperada ${tienda.storeId}), rango=${datos.start_at} → ${datos.end_at}`,
+      );
+    }
+    this.logger.log(`  · [${tienda.nombre}] Export validado: tienda ${datos.store_id}, ${datos.start_at} → ${datos.end_at}`);
   }
 
   // ─── Paso 2: procesar Excel en memoria ───────────────────────────────────
@@ -423,12 +393,16 @@ export class DescargaPedidosService implements OnModuleInit {
         webEmail: this.configService.getOrThrow('descargaPedidos.cali.webEmail'),
         webPassword: this.configService.getOrThrow('descargaPedidos.cali.webPassword'),
         driveFolderId: this.configService.get('descargaPedidos.cali.driveFolderId', ''),
+        storeName: 'Partner Shop',
+        storeId: this.configService.getOrThrow('venndelo.stores.cali.storeId'),
       },
       {
         nombre: 'Bogotá',
         webEmail: this.configService.getOrThrow('descargaPedidos.bogota.webEmail'),
         webPassword: this.configService.getOrThrow('descargaPedidos.bogota.webPassword'),
         driveFolderId: this.configService.get('descargaPedidos.bogota.driveFolderId', ''),
+        storeName: 'Partnsershop2.0',
+        storeId: this.configService.getOrThrow('venndelo.stores.bogota.storeId'),
       },
     ];
   }
