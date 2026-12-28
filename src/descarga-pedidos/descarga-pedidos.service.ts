@@ -14,7 +14,6 @@ interface TiendaConfig {
   webPassword: string;
   driveFolderId: string;
   storeName: string; // nombre en la pantalla "Selecciona tu tienda"
-  storeId: string;
 }
 
 interface ArchivoProcessado {
@@ -140,8 +139,6 @@ export class DescargaPedidosService implements OnModuleInit {
       }
     }
 
-    this.validarExportacion(downloadUrl, tienda, startAt, hoy);
-
     // ── Descarga con reintentos ───────────────────────────────────────────────
     const MAX_DOWNLOAD_ATTEMPTS = 3;
     const DOWNLOAD_TIMEOUT_MS   = 300_000; // 5 minutos por intento
@@ -227,6 +224,12 @@ export class DescargaPedidosService implements OnModuleInit {
       }
 
       await page.goto('https://app.venndelo.com/web/#/app/pedidos-l3', { waitUntil: 'load' });
+      // El enlace de descarga no dice de qué tienda es: se comprueba la tienda activa antes de exportar
+      const tiendaActiva = (await page.locator('.store-name-label').first().innerText()).trim();
+      if (tiendaActiva !== tienda.storeName) {
+        throw new Error(`Tienda activa "${tiendaActiva}", se esperaba "${tienda.storeName}"`);
+      }
+
       await page.locator('a[ng-click^="togglePopExportar"]').click();
       await page.getByText('Exportar Pedidos', { exact: true }).click();
 
@@ -238,30 +241,33 @@ export class DescargaPedidosService implements OnModuleInit {
       await inputHasta.fill(hasta);
       await inputHasta.press('Enter');
 
-      // El panel abre el archivo en una ventana nueva: se escucha en todo el contexto
-      const [request] = await Promise.all([
-        context.waitForEvent('request', {
-          predicate: (r) => r.url().includes('/v2/api/download/order-export/'),
+      // La descarga se hace por fuera: se evita que el navegador baje el archivo dos veces
+      await context.route(/\/v2\/api\/download\/order-export/, (route) => route.abort());
+
+      // El enlace se toma de la respuesta del panel, sin depender de su formato
+      const [response] = await Promise.all([
+        context.waitForEvent('response', {
+          predicate: (r) => r.url().includes('Admin_Order_Export.export') && r.request().method() === 'POST',
           timeout: 120_000,
         }),
         page.getByText('Exportar', { exact: true }).click(),
       ]);
-      return request.url();
+
+      const enviado = response.request().postDataJSON()?.params;
+      if (enviado?.start_at !== desde || enviado?.end_at !== hasta) {
+        throw new Error(`El panel exportó ${enviado?.start_at} → ${enviado?.end_at}, se esperaba ${desde} → ${hasta}`);
+      }
+
+      const data = await response.json();
+      const url: string | undefined = data?.result?.url;
+      if (!url?.startsWith('https://app.venndelo.com/')) {
+        throw new Error(data?.error?.message ?? `Venndelo no devolvió el enlace de descarga (HTTP ${response.status()})`);
+      }
+      this.logger.log(`  · [${tienda.nombre}] Export validado: tienda ${tiendaActiva}, ${desde} → ${hasta}`);
+      return url;
     } finally {
       await browser.close();
     }
-  }
-
-  // La URL trae un JWT con la tienda y el rango: se comprueba antes de usar el archivo
-  private validarExportacion(url: string, tienda: TiendaConfig, desde: string, hasta: string): void {
-    const payload = url.split('/order-export/')[1]?.split('.')[1] ?? '';
-    const datos = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8') || '{}');
-    if (String(datos.store_id) !== String(tienda.storeId) || datos.start_at !== desde || datos.end_at !== hasta) {
-      throw new Error(
-        `El export no corresponde a ${tienda.nombre}: tienda=${datos.store_id} (esperada ${tienda.storeId}), rango=${datos.start_at} → ${datos.end_at}`,
-      );
-    }
-    this.logger.log(`  · [${tienda.nombre}] Export validado: tienda ${datos.store_id}, ${datos.start_at} → ${datos.end_at}`);
   }
 
   // ─── Paso 2: procesar Excel en memoria ───────────────────────────────────
@@ -394,7 +400,6 @@ export class DescargaPedidosService implements OnModuleInit {
         webPassword: this.configService.getOrThrow('descargaPedidos.cali.webPassword'),
         driveFolderId: this.configService.get('descargaPedidos.cali.driveFolderId', ''),
         storeName: 'Partner Shop',
-        storeId: this.configService.getOrThrow('venndelo.stores.cali.storeId'),
       },
       {
         nombre: 'Bogotá',
@@ -402,7 +407,6 @@ export class DescargaPedidosService implements OnModuleInit {
         webPassword: this.configService.getOrThrow('descargaPedidos.bogota.webPassword'),
         driveFolderId: this.configService.get('descargaPedidos.bogota.driveFolderId', ''),
         storeName: 'Partnsershop2.0',
-        storeId: this.configService.getOrThrow('venndelo.stores.bogota.storeId'),
       },
     ];
   }
